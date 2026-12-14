@@ -772,10 +772,16 @@ def _input_chips(inputs):
 def _agent_card(step, total, agent, output, inputs, message, cost, seconds):
     body = (
         f'<div style="color:#57606a;margin-bottom:6px">{html.escape(agent["job"])}</div>'
-        f'<div style="margin-bottom:8px"><b>Read:</b> {_input_chips(inputs)}</div>'
-        f'<div style="font-weight:600;margin-bottom:2px">Wrote: '
-        f'{html.escape(_all_labels().get(agent["writes"], agent["writes"]))}</div>'
-        f"{_render(output)}"
+        f'<div style="margin-bottom:8px"><b>📥 Read:</b> {_input_chips(inputs)}</div>'
+        + (
+            '<div style="font-weight:600;margin-bottom:4px">📤 Its work:</div>'
+            if agent.get("custom")
+            else '<div style="font-weight:600;margin-bottom:4px">📤 Wrote the '
+            f'{html.escape(_all_labels().get(agent["writes"], agent["writes"]).lower())}:</div>'
+        )
+        + _summary(agent, output)
+        + _problems_box(output.get("problems"))
+        + _details("🗂️ See the full form", _render({k: v for k, v in output.items() if k != "problems"}))
         + _details("📋 What this agent was told (its instructions)", _pre(agent["instructions"]))
         + _details("📥 Exactly what this agent received", _pre(message))
     )
@@ -789,12 +795,251 @@ def _agent_card(step, total, agent, output, inputs, message, cost, seconds):
 
 
 # ---------------------------------------------------------------------------
+# Short summaries: the few fields a manager needs, instead of the whole form
+# ---------------------------------------------------------------------------
+def _short_table(rows):
+    cells = "".join(
+        f'<tr><td style="padding:3px 10px 3px 0;color:#57606a;white-space:nowrap;vertical-align:top">'
+        f'{html.escape(label)}</td><td style="padding:3px 0;vertical-align:top">{value}</td></tr>'
+        for label, value in rows
+    )
+    return f'<table style="border-collapse:collapse;color:#1f2328">{cells}</table>'
+
+
+def _txt(value):
+    """A value as short escaped text; blank values in red."""
+    if value is None or value == "" or value == []:
+        return _blank()
+    if isinstance(value, list):
+        return html.escape(", ".join(str(v) for v in value))
+    return html.escape(str(value))
+
+
+def _badge(text, good):
+    colors = {True: "#dafbe1;color:#116329", False: "#ffebe9;color:#82071e", None: "#fff8c5;color:#4d2d00"}
+    return (
+        f'<span style="background:{colors[good]};border-radius:12px;padding:1px 9px;'
+        f'font-weight:600;font-size:13px">{html.escape(str(text))}</span>'
+    )
+
+
+def _yes_no(value, good_when=True):
+    if value is None:
+        return _badge("unknown", None)
+    return _badge("yes" if value else "no", value == good_when)
+
+
+def _code_chips(codes):
+    if not codes:
+        return _blank()
+    chips = []
+    for c in codes:
+        code = c.get("code", "?") if isinstance(c, dict) else c
+        desc = c.get("description", "") if isinstance(c, dict) else ""
+        chips.append(
+            '<span style="display:inline-block;border:1px solid #d0d7de;border-radius:6px;'
+            'padding:1px 7px;margin:2px 4px 2px 0;font-size:13px">'
+            f"<b>{html.escape(str(code))}</b> {html.escape(str(desc))}</span>"
+        )
+    return "".join(chips)
+
+
+def _summary(agent, out):
+    """The handful of fields that matter, for each built-in agent."""
+    kind = agent["writes"]
+    if kind == "intake_form":
+        p, c = out.get("patient") or {}, out.get("clinical") or {}
+        ins, con = out.get("insurance") or {}, out.get("contact") or {}
+        urgency = (c.get("urgency") or "").lower()
+        missing = out.get("missing_information") or []
+        return _short_table([
+            ("Patient", _txt(" · ".join(str(x) for x in (p.get("full_name"), p.get("sex"), p.get("date_of_birth")) if x))),
+            ("Reason", _txt(c.get("chief_complaint"))),
+            ("Urgency", _badge(urgency or "unknown", urgency in ("routine", "soon"))),
+            ("Insurance", _txt(" · ".join(str(x) for x in (ins.get("provider"), ins.get("plan_type")) if x))),
+            ("Member ID / group", f'{_txt(ins.get("member_id"))} / {_txt(ins.get("group_number"))}'),
+            ("Phone", _txt(con.get("phone"))),
+            ("Still need to ask", _txt(missing) if missing else _badge("nothing", True)),
+        ])
+    if kind == "eligibility_check":
+        status = out.get("status") or "?"
+        prior_auth = out.get("services_needing_prior_authorization") or []
+        rows = [
+            ("Result", _badge(status, status == "VERIFIED")),
+            ("Patient found", _yes_no(out.get("member_found"))),
+            ("Coverage active", _yes_no(out.get("coverage_active"))),
+            ("Details match", _yes_no(out.get("details_match_member_record"))),
+            ("Member ID on record", _txt(out.get("member_id_on_record"))),
+        ]
+        if out.get("referral_required"):
+            rows.append(("Referral needed / on file", f'yes / {_yes_no(out.get("referral_on_file"))}'))
+        rows += [("Copay", _txt(out.get("specialist_copay"))),
+                 ("Needs prior authorization", _txt(prior_auth) if prior_auth else "nothing")]
+        return _short_table(rows)
+    if kind == "billing_codes":
+        return _short_table([
+            ("Diagnoses (ICD-10)", _code_chips(out.get("diagnosis_codes"))),
+            ("Services billed", _code_chips(out.get("procedure_codes"))),
+        ])
+    if kind == "claim_form":
+        lines = out.get("service_lines") or []
+        fields = [
+            ("Patient", out.get("patient_name")), ("Date of birth", out.get("date_of_birth")),
+            ("Insurer", out.get("insurance_company")), ("Member ID", out.get("member_id")),
+            ("Group number", out.get("group_number")), ("Date of service", out.get("date_of_service")),
+            ("Doctor", out.get("rendering_provider")), ("Diagnosis codes", out.get("diagnosis_codes")),
+            ("Services", [l.get("procedure_code") for l in lines if isinstance(l, dict)]),
+        ]
+        boxes = "".join(
+            '<div style="border:1px solid #d0d7de;border-radius:4px;padding:3px 7px;background:#fafbfc">'
+            f'<div style="font-size:10px;color:#57606a;text-transform:uppercase">{html.escape(label)}</div>'
+            f'<div style="font-family:monospace;font-size:13px;color:#0550ae">{_txt(value)}</div></div>'
+            for label, value in fields
+        )
+        return (
+            '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:5px;'
+            f'max-width:720px">{boxes}</div>'
+        )
+    if kind == "audit_report":
+        verdict = out.get("verdict") or "?"
+        good = {"READY TO SUBMIT": True, "FIX BEFORE SUBMITTING": None}.get(verdict, False)
+        sev = {"high": "🔴", "medium": "🟠", "low": "🟡"}
+        issues = "".join(
+            f'<li>{sev.get(str(i.get("severity")).lower(), "•")} {html.escape(str(i.get("problem", "")))}'
+            f'<br><span style="color:#57606a">Fix: {html.escape(str(i.get("how_to_fix", "")))}</span></li>'
+            for i in (out.get("issues") or []) if isinstance(i, dict)
+        )
+        return (
+            f'{_badge(verdict, good)} <b>{html.escape(str(out.get("score_out_of_10", "?")))}/10</b>'
+            + (f'<ul style="margin:6px 0">{issues}</ul>' if issues else '<div style="margin-top:4px">No issues found.</div>')
+        )
+    result = out.get("result")  # an agent written by a participant
+    if isinstance(result, str):
+        return f'<div style="white-space:pre-wrap;background:#f6f8fa;border-radius:6px;padding:8px">{html.escape(result)}</div>'
+    return _render(result)
+
+
+# ---------------------------------------------------------------------------
+# The patient's documents: an incoming call you can listen to, and a paper note
+# ---------------------------------------------------------------------------
+_VOICES = {"Robert Miller": "male", "Maria Gonzalez": "female", "Linda Chen": "female"}
+
+
+def _listen_button(text, voice="female"):
+    """A button that reads the text aloud with the browser's built-in voice (free, no install)."""
+    script = (
+        "var s=window.speechSynthesis,b=this;"
+        "if(!s){alert('This browser cannot read text aloud.');return;}"
+        "if(s.speaking){s.cancel();b.textContent='▶ Listen to the call';return;}"
+        "var u=new SpeechSynthesisUtterance(JSON.parse(b.dataset.text));u.rate=0.95;u.lang='en-US';"
+        "var en=s.getVoices().filter(function(v){return /^en/i.test(v.lang);});"
+        "var male=/(\\bmale|david|alex|daniel|fred|guy|mark|james|aaron|arthur)/i,female=/(female|zira|samantha|aria|jenny|karen|susan|victoria|moira|tessa|google us english)/i;"
+        "var pick=en.filter(function(v){return b.dataset.voice=='male'?(male.test(v.name)&&!/female/i.test(v.name)):female.test(v.name);})[0]||en[0];"
+        "if(pick){u.voice=pick;}else if(b.dataset.voice=='male'){u.pitch=0.8;}"
+        "u.onend=function(){b.textContent='▶ Listen to the call';};"
+        "b.textContent='■ Stop';s.speak(u);"
+    )
+    return (
+        f'<button data-text="{html.escape(json.dumps(" ".join(text.split())))}" data-voice="{voice}" '
+        f'onclick="{html.escape(script)}" style="background:#1a7f37;color:#ffffff;border:none;'
+        'border-radius:16px;padding:5px 14px;font-size:13px;cursor:pointer">▶ Listen to the call</button>'
+    )
+
+
+def _highlight(text, form):
+    """Mark the words of the call that ended up in the form."""
+    skip = {"notes", "missing_information", "problems", "urgency", "chief_complaint",
+            "suggested_specialty", "symptom_duration", "sex"}
+    values = []
+
+    def collect(value, key=""):
+        if key in skip:
+            return
+        if isinstance(value, dict):
+            for k, v in value.items():
+                collect(v, k)
+        elif isinstance(value, list):
+            for v in value:
+                collect(v, key)
+        elif isinstance(value, str) and len(value.strip()) >= 3:
+            values.append(value.strip())
+
+    collect(form)
+    spans = []
+    lower = text.lower()
+    for value in values:
+        start = lower.find(value.lower())
+        while start != -1:
+            spans.append((start, start + len(value)))
+            start = lower.find(value.lower(), start + 1)
+    spans.sort()
+    merged = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    out, pos = [], 0
+    for s, e in merged:
+        out.append(html.escape(text[pos:s]))
+        out.append(f'<mark style="background:#fff3a3;color:#1f2328;border-radius:3px">{html.escape(text[s:e])}</mark>')
+        pos = e
+    out.append(html.escape(text[pos:]))
+    return "".join(out)
+
+
+def _phone_card(name, text, voice="female", form=None):
+    words = " ".join(text.split())
+    shown = _highlight(words, form) if form else html.escape(words)
+    tip = ('<div style="font-size:12px;color:#57606a;margin-top:4px">'
+           "<mark style=\"background:#fff3a3\">Highlighted</mark> = copied into the form</div>") if form else ""
+    return (
+        '<div style="flex:1 1 360px;min-width:300px;background:#f0f7ff;color:#1f2328;border:1px solid #b6d4fe;'
+        'border-radius:12px;padding:10px 12px">'
+        '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">'
+        '<div style="font-size:26px">📞</div><div style="flex:1"><div style="font-size:12px;color:#57606a">'
+        f'Incoming call</div><div style="font-weight:700">{html.escape(name)}</div></div>'
+        f"{_listen_button(words, voice)}</div>"
+        '<div style="background:#ffffff;border-radius:4px 14px 14px 14px;padding:8px 11px;font-size:13px;'
+        f'line-height:1.5;max-height:230px;overflow:auto;box-shadow:0 1px 2px rgba(0,0,0,.08)">“{shown}”</div>'
+        f"{tip}</div>"
+    )
+
+
+def _note_card(text):
+    return (
+        '<div style="flex:1 1 360px;min-width:300px;background:#fffbe6;color:#1f2328;border:1px solid #e9d98f;'
+        'border-radius:4px;padding:10px 12px;box-shadow:2px 2px 0 #efe3a8">'
+        '<div style="font-weight:700;margin-bottom:6px">📝 Doctor\'s visit note '
+        '<span style="font-weight:400;color:#57606a;font-size:12px">(written after the appointment)</span></div>'
+        '<div style="font-family:Georgia,serif;font-size:12.5px;white-space:pre-wrap;line-height:1.45;'
+        f'max-height:230px;overflow:auto">{html.escape(text.strip())}</div></div>'
+    )
+
+
+def _case_html(case):
+    """The patient's case file as the agents receive it, before any agent runs."""
+    name = case["name"]
+    parts = [_phone_card(name, case["phone_call"], _VOICES.get(name, "female"))]
+    if case.get("visit_note"):
+        parts.append(_note_card(case["visit_note"]))
+    return (
+        f'<div style="{_CARD};border-left:5px solid #8250df">'
+        f'<div style="font-weight:700;font-size:15px;margin-bottom:8px">📂 {html.escape(name)}\'s case file: '
+        "what the agents start with</div>"
+        f'<div style="display:flex;flex-wrap:wrap;gap:10px">{"".join(parts)}</div>'
+        + _details("📘 The insurance companies' rules and member list (the agents use this too)", _pre(PAYER_RULES.strip()))
+        + "</div>"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Step 3: one agent, phone call -> intake form
 # ---------------------------------------------------------------------------
 @_friendly
 def fill_intake_form_from_phone_call(phone_call, save_to="patient_intake.json"):
     """The Patient Intake Agent reads a phone-call transcript, fills in the intake form,
-    shows it and saves it to a file."""
+    shows the call and the form side by side, and saves the form to a file."""
     if not str(phone_call).strip():
         raise _FriendlyError("The phone call is empty. Paste a transcript between the quotes.")
     agent = _BUILT_IN_AGENTS[0]
@@ -810,35 +1055,35 @@ def fill_intake_form_from_phone_call(phone_call, save_to="patient_intake.json"):
             'font-weight:700;margin-bottom:8px">🚨 EMERGENCY: direct this caller to 911 / '
             "the emergency room now.</div>"
         )
-    sections = "".join(
-        f'<div style="font-weight:600;margin:10px 0 2px">{_nice(key)}</div>{_render(value)}'
-        for key, value in form.items()
-        if key != "problems"
+    name = (form.get("patient") or {}).get("full_name") or "Caller"
+    voice = "male" if str((form.get("patient") or {}).get("sex", "")).lower().startswith("m") else "female"
+    form_side = (
+        '<div style="flex:1 1 320px;min-width:280px">'
+        '<div style="font-weight:700;margin-bottom:6px">📋 The intake form the agent filled in</div>'
+        f"{_summary(agent, form)}{_problems_box(form.get('problems'))}</div>"
     )
-    body = banner + sections + _problems_box(form.get("problems"))
-    body += _details("📋 What this agent was told (its instructions)", _pre(agent["instructions"]))
+    body = (
+        banner
+        + '<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start">'
+        + _phone_card(name, phone_call, voice, form=form)
+        + '<div style="font-size:26px;align-self:center;color:#57606a">➜</div>'
+        + form_side
+        + "</div>"
+        + _details("🗂️ See the full form", _render({k: v for k, v in form.items() if k != "problems"}))
+        + _details("📋 What this agent was told (its instructions)", _pre(agent["instructions"]))
+    )
     if save_to:
         with open(save_to, "w") as f:
             json.dump(form, f, indent=2)
     footer = f"took {seconds:.1f} s · cost {_money(cost)}"
     if save_to:
-        footer += f" · saved to {html.escape(save_to)}"
-    _show(_card("📞 Patient Intake Agent: the filled-in intake form", body, footer=footer))
+        footer += f" · full form saved to {html.escape(save_to)}"
+    _show(_card("📞 Patient Intake Agent: phone call ➜ intake form", body, footer=footer))
 
 
 # ---------------------------------------------------------------------------
 # Step 4: the pipeline
 # ---------------------------------------------------------------------------
-def _case_documents_html(name):
-    case = SAMPLE_PATIENTS[name]
-    return (
-        f'<div style="{_CARD}">'
-        f'<div style="font-weight:700">📞 {html.escape(name)}: phone call</div>{_pre(case["phone_call"].strip())}'
-        f'<div style="font-weight:700;margin-top:8px">🩺 Doctor\'s visit note (written after the appointment)</div>'
-        f'{_pre(case["visit_note"].strip())}</div>'
-    )
-
-
 @_friendly
 def show_sample_patient(name=None):
     """Show a sample patient's phone call and visit note (no AI is used, so it is free)."""
@@ -846,7 +1091,7 @@ def show_sample_patient(name=None):
         names = ", ".join(f'"{n}"' for n in SAMPLE_PATIENTS)
         _show(_card("Sample patients", f"Choose one of: {html.escape(names)}"))
         return
-    _show(_case_documents_html(_load_case(name)["name"]))
+    _show(_case_html(_load_case(name)))
 
 
 def _load_case(patient):
@@ -977,6 +1222,7 @@ def _run_pipeline(patient, remove, set_status):
     case = _load_case(patient)
     removed = _removed_names(remove)
     active = [a for a in _pipeline if a["name"] not in removed]
+    _show(_case_html(case))
     _show(_diagram_html(removed))
     total_cost, start = 0.0, time.time()
     for step, agent in enumerate(active, 1):
@@ -1051,7 +1297,7 @@ def open_rcm_pipeline_playground():
     patient = w.Dropdown(options=list(SAMPLE_PATIENTS), value="Robert Miller", description="Patient:")
     documents = w.HTML()
     docs_box = w.Accordion(children=[documents], selected_index=None)
-    docs_box.set_title(0, "📄 Read this patient's phone call and visit note")
+    docs_box.set_title(0, "📂 Open this patient's case file (phone call + visit note)")
     toggles = {
         a["name"]: w.Checkbox(
             value=True, description=f'{a["icon"]}  {a["name"]}', indent=False,
@@ -1071,7 +1317,7 @@ def open_rcm_pipeline_playground():
 
     def refresh(*_):
         diagram.value = _diagram_html(removed())
-        documents.value = _case_documents_html(patient.value)
+        documents.value = _case_html(_load_case(patient.value))
 
     for box in toggles.values():
         box.observe(refresh, names="value")
