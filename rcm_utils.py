@@ -14,6 +14,7 @@ functions listed in __all__ below, and each one does one whole job:
     open_rcm_pipeline_playground()           tick boxes to add / remove agents, click Run
     create_my_own_agent(name, job)           add a new agent written in plain English
     reset_rcm_pipeline()                     remove the agents you created
+    open_rcm_chat_assistant()                a ChatGPT-style chat page about the clinic's claims
 
 How removing an agent works
 ---------------------------
@@ -48,6 +49,7 @@ __all__ = [
     "open_rcm_pipeline_playground",
     "create_my_own_agent",
     "reset_rcm_pipeline",
+    "open_rcm_chat_assistant",
 ]
 
 # ---------------------------------------------------------------------------
@@ -111,23 +113,11 @@ def _explain_api_error(response):
     return f"OpenAI returned error {response.status_code}: {message}"
 
 
-def _call_model(instructions, message, want_json=False):
-    """Send one request to the model. Returns (reply text, cost in dollars)."""
+def _post_responses(body):
+    """One request to OpenAI's Responses API, with retries. Returns (response data, cost)."""
     key = os.environ.get(KEY_NAME, "").strip()
     if not key:
         raise _FriendlyError("There is no API key yet. Run setup_api_key() first.")
-
-    body = {
-        "model": MODEL,
-        "instructions": instructions,
-        "input": message,
-        "reasoning": {"effort": REASONING_EFFORT},
-    }
-    if want_json:
-        # OpenAI's JSON mode needs the word "JSON" in the message itself.
-        body["input"] = f"{message}\n\nReply with one JSON object."
-        body["text"] = {"format": {"type": "json_object"}}
-
     for attempt in range(3):
         try:
             response = requests.post(
@@ -137,7 +127,7 @@ def _call_model(instructions, message, want_json=False):
             if attempt == 2:
                 raise _FriendlyError(
                     f"Could not reach OpenAI ({type(err).__name__}). "
-                    "Check the internet connection and run the cell again."
+                    "Check the internet connection and try again."
                 )
             time.sleep(3)
             continue
@@ -151,20 +141,39 @@ def _call_model(instructions, message, want_json=False):
         raise _FriendlyError(_explain_api_error(response))
 
     data = response.json()
-    text = "".join(
-        part.get("text", "")
-        for item in data.get("output", [])
-        if item.get("type") == "message"
-        for part in item.get("content", [])
-        if part.get("type") == "output_text"
-    )
     usage = data.get("usage") or {}
     cost = (
         usage.get("input_tokens", 0) * PRICE_PER_MILLION_TOKENS["input"]
         + usage.get("output_tokens", 0) * PRICE_PER_MILLION_TOKENS["output"]
     ) / 1_000_000
     _session["cost"] += cost
-    return text, cost
+    return data, cost
+
+
+def _output_text(data):
+    return "".join(
+        part.get("text", "")
+        for item in data.get("output", [])
+        if item.get("type") == "message"
+        for part in item.get("content", [])
+        if part.get("type") == "output_text"
+    )
+
+
+def _call_model(instructions, message, want_json=False):
+    """Send one request to the model. Returns (reply text, cost in dollars)."""
+    body = {
+        "model": MODEL,
+        "instructions": instructions,
+        "input": message,
+        "reasoning": {"effort": REASONING_EFFORT},
+    }
+    if want_json:
+        # OpenAI's JSON mode needs the word "JSON" in the message itself.
+        body["input"] = f"{message}\n\nReply with one JSON object."
+        body["text"] = {"format": {"type": "json_object"}}
+    data, cost = _post_responses(body)
+    return _output_text(data), cost
 
 
 def _money(dollars):
@@ -1236,6 +1245,7 @@ def _run_pipeline(patient, remove, set_status):
     set_status("")
     _show(_final_banner(case, removed, total_cost, seconds))
 
+    _session.setdefault("cases", {})[case["name"]] = {"agents_removed": removed, "case_file": case}
     audit = case.get("audit_report") or {}
     _session["history"].append(
         {
@@ -1408,3 +1418,624 @@ def reset_rcm_pipeline():
     """Remove the agents you created and go back to the 5 built-in agents."""
     _pipeline[:] = [dict(agent) for agent in _BUILT_IN_AGENTS]
     _show(_card("The pipeline is back to the 5 built-in agents", _diagram_html()))
+
+
+# ===========================================================================
+# Step 8: the RCM chat assistant (a chat web page, like ChatGPT or Claude)
+#
+# The page talks to a tiny web server running inside this notebook. For every
+# question, the model may call tools: look up exact numbers in a fictional
+# claims dataset, read a patient's case file, or draw a chart. Python computes
+# every number; the model only chooses what to look up and explains it.
+# ===========================================================================
+import random as _random
+import re as _re
+import socket as _socket
+import threading as _threading
+from http.server import BaseHTTPRequestHandler as _Handler
+from http.server import ThreadingHTTPServer as _Server
+
+
+def _make_claims(seed=2026, n=600):
+    """A fictional clinic's claims for January to November 2026, with realistic patterns."""
+    rnd = _random.Random(seed)
+    payers = {  # share, base denial chance, paid share of billed, average days to pay
+        "Blue Cross Blue Shield PPO": (0.28, 0.07, 0.62, 24),
+        "Aetna HMO": (0.20, 0.15, 0.58, 31),
+        "Medicare": (0.25, 0.05, 0.45, 14),
+        "UnitedHealthcare": (0.15, 0.11, 0.60, 28),
+        "Medicaid": (0.12, 0.13, 0.35, 45),
+    }
+    visits = {  # department -> (visit type, billed range)
+        "Cardiology": [("New patient visit", 280, 420), ("Follow-up visit", 140, 220), ("Imaging", 900, 1600)],
+        "Orthopedics": [("New patient visit", 250, 380), ("Follow-up visit", 120, 200), ("Imaging", 600, 1400), ("Procedure", 1500, 4200)],
+        "Internal Medicine": [("New patient visit", 200, 300), ("Follow-up visit", 110, 180), ("Annual wellness visit", 170, 240)],
+        "Radiology": [("Imaging", 400, 1800)],
+    }
+    claims = []
+    for i in range(n):
+        month = 1 + int(rnd.random() * 11)
+        payer = rnd.choices(list(payers), weights=[p[0] for p in payers.values()])[0]
+        department = rnd.choices(list(visits), weights=[0.3, 0.27, 0.3, 0.13])[0]
+        visit_type, low, high = rnd.choice(visits[department])
+        billed = round(rnd.uniform(low, high), 2)
+        _, base_denial, paid_share, days = payers[payer]
+        chance = base_denial
+        if visit_type in ("Imaging", "Procedure"):
+            chance += 0.07
+        if department == "Orthopedics" and month in (6, 7, 8):  # a new prior-authorization rule
+            chance += 0.15
+        if payer == "Aetna HMO" and department != "Internal Medicine":
+            chance += 0.08
+        pending_chance = {10: 0.25, 11: 0.55}.get(month, 0.02)
+        if rnd.random() < pending_chance:
+            status = "Pending"
+        elif rnd.random() < chance:
+            status = "Denied"
+        else:
+            status = "Paid"
+        reason = None
+        if status == "Denied":
+            options = {"Coding error": 3, "Missing or wrong member ID": 2, "Duplicate claim": 1, "Filed too late": 1}
+            if visit_type in ("Imaging", "Procedure"):
+                options["Missing prior authorization"] = 7
+            if payer == "Aetna HMO" and department != "Internal Medicine":
+                options["No referral on file"] = 7
+            reason = rnd.choices(list(options), weights=list(options.values()))[0]
+        claims.append({
+            "claim_id": f"C26-{i + 1:04d}",
+            "month": f"2026-{month:02d}",
+            "payer": payer,
+            "department": department,
+            "visit_type": visit_type,
+            "billed_amount": billed,
+            "paid_amount": round(billed * paid_share * rnd.uniform(0.9, 1.05), 2) if status == "Paid" else 0.0,
+            "status": status,
+            "denial_reason": reason,
+            "days_to_payment": max(5, int(rnd.gauss(days, days * 0.25))) if status == "Paid" else None,
+        })
+    return sorted(claims, key=lambda c: (c["month"], c["claim_id"]))
+
+
+CLAIMS = _make_claims()
+_GROUPABLE = ["payer", "department", "visit_type", "month", "status", "denial_reason"]
+_MEASURES = ["claim_count", "total_billed", "total_paid", "total_denied_amount",
+             "denial_rate_percent", "collection_rate_percent", "avg_days_to_payment"]
+
+
+def _filtered(filters):
+    rows = CLAIMS
+    for column, value in (filters or {}).items():
+        if column not in _GROUPABLE and column != "claim_id":
+            raise ValueError(f"unknown column {column!r}; filterable columns: {_GROUPABLE}")
+        wanted = str(value).strip().lower()
+        rows = [r for r in rows if str(r.get(column)).lower() == wanted]
+    return rows
+
+
+def _measure(rows, measure):
+    decided = [r for r in rows if r["status"] != "Pending"]
+    if measure == "claim_count":
+        return len(rows)
+    if measure == "total_billed":
+        return round(sum(r["billed_amount"] for r in rows), 2)
+    if measure == "total_paid":
+        return round(sum(r["paid_amount"] for r in rows), 2)
+    if measure == "total_denied_amount":
+        return round(sum(r["billed_amount"] for r in rows if r["status"] == "Denied"), 2)
+    if measure == "denial_rate_percent":
+        return round(100 * sum(r["status"] == "Denied" for r in decided) / len(decided), 1) if decided else None
+    if measure == "collection_rate_percent":
+        billed = sum(r["billed_amount"] for r in decided)
+        return round(100 * sum(r["paid_amount"] for r in decided) / billed, 1) if billed else None
+    if measure == "avg_days_to_payment":
+        days = [r["days_to_payment"] for r in rows if r["days_to_payment"] is not None]
+        return round(sum(days) / len(days), 1) if days else None
+    raise ValueError(f"unknown measure {measure!r}; measures: {_MEASURES}")
+
+
+def _query_claims(measure, group_by=None, filters=None, sort="value_desc"):
+    group_by = [g for g in (group_by or []) if g][:2]
+    for column in group_by:
+        if column not in _GROUPABLE:
+            raise ValueError(f"cannot group by {column!r}; choose from {_GROUPABLE}")
+    rows = _filtered(filters)
+    if not group_by:
+        return {"measure": measure, "filters": filters or {}, "claims_matched": len(rows),
+                "value": _measure(rows, measure)}
+    groups = {}
+    for r in rows:
+        groups.setdefault(tuple(str(r[g]) for g in group_by), []).append(r)
+    table = [dict(zip(group_by, key), **{measure: _measure(members, measure), "claims": len(members)})
+             for key, members in groups.items()]
+    if sort == "label" or "month" in group_by:
+        table.sort(key=lambda t: [t[g] for g in group_by])
+    else:
+        table.sort(key=lambda t: (t[measure] is None, -(t[measure] or 0) if sort != "value_asc" else (t[measure] or 0)))
+    return {"measure": measure, "group_by": group_by, "filters": filters or {}, "rows": table[:60]}
+
+
+def _list_claims(filters=None, sort_by="billed_amount", limit=10):
+    rows = _filtered(filters)
+    if sort_by in ("billed_amount", "paid_amount", "days_to_payment"):
+        rows = sorted(rows, key=lambda r: r[sort_by] or 0, reverse=True)
+    return {"claims_matched": len(rows), "claims": rows[: max(1, min(int(limit or 10), 20))]}
+
+
+def _patient_case(patient):
+    case = _load_case(patient)
+    name = case["name"]
+    out = {"patient": name, "phone_call": case.get("phone_call"), "visit_note": case.get("visit_note")}
+    run = (_session.get("cases") or {}).get(name)
+    if run:
+        out["latest_pipeline_run"] = {
+            "agents_removed": run["agents_removed"],
+            "agent_outputs": {k: v for k, v in run["case_file"].items() if k not in ("name", "payer_rules", *_DOCUMENTS)},
+        }
+    else:
+        out["latest_pipeline_run"] = "The agent pipeline has not been run for this patient in this session."
+    return out
+
+
+_ASSISTANT_TOOLS = [
+    {
+        "type": "function",
+        "name": "query_claims",
+        "description": "Compute an exact number from the clinic's claims data, optionally per group "
+                       "(for example denial rate per payer, or total billed per month).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "measure": {"type": "string", "enum": _MEASURES,
+                            "description": "denial_rate_percent = denied / (paid + denied); pending claims are left out. "
+                                           "collection_rate_percent = paid / billed for paid and denied claims."},
+                "group_by": {"type": "array", "items": {"type": "string", "enum": _GROUPABLE},
+                             "description": "0 to 2 columns to break the number down by."},
+                "filters": {"type": "object", "additionalProperties": {"type": "string"},
+                            "description": 'Exact matches, e.g. {"payer": "Aetna HMO", "month": "2026-07"}.'},
+                "sort": {"type": "string", "enum": ["value_desc", "value_asc", "label"]},
+            },
+            "required": ["measure"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_claims",
+        "description": "List individual claims (at most 20) matching filters, largest first.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filters": {"type": "object", "additionalProperties": {"type": "string"}},
+                "sort_by": {"type": "string", "enum": ["billed_amount", "paid_amount", "days_to_payment"]},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_patient_case",
+        "description": "Read a sample patient's phone call and visit note, plus what the agent pipeline "
+                       "produced for them in this session (intake form, codes, claim, audit), if it was run.",
+        "parameters": {
+            "type": "object",
+            "properties": {"patient": {"type": "string", "enum": list(SAMPLE_PATIENTS)}},
+            "required": ["patient"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "make_chart",
+        "description": "Draw a chart in the chat. Use ONLY numbers returned by query_claims. Returns a "
+                       "chart number; write [[chart N]] in your answer where the chart should appear.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "chart_type": {"type": "string", "enum": ["bar", "horizontal_bar", "stacked_bar", "line", "pie", "doughnut"]},
+                "title": {"type": "string"},
+                "labels": {"type": "array", "items": {"type": "string"},
+                           "description": "Categories or months along the axis."},
+                "series": {"type": "array", "description": "One or more lines/bar groups; pie charts use one.",
+                           "items": {"type": "object", "properties": {
+                               "name": {"type": "string"},
+                               "values": {"type": "array", "items": {"type": "number"}}},
+                               "required": ["name", "values"]}},
+                "x_label": {"type": "string"},
+                "y_label": {"type": "string"},
+                "value_format": {"type": "string", "enum": ["number", "dollars", "percent"]},
+            },
+            "required": ["chart_type", "title", "labels", "series"],
+        },
+    },
+]
+
+_ASSISTANT_PROMPT = f"""You are the RCM Assistant, a chat assistant for the managers of a clinic's
+revenue cycle management (RCM) team. This is a teaching tool: all data is fictional.
+
+What you can use:
+- The clinic's claims from January to November 2026 ({len(CLAIMS)} claims). Columns: claim_id,
+  month ("2026-01" ... "2026-11"), payer ({", ".join(sorted({c["payer"] for c in CLAIMS}))}),
+  department ({", ".join(sorted({c["department"] for c in CLAIMS}))}), visit_type
+  ({", ".join(sorted({c["visit_type"] for c in CLAIMS}))}), billed_amount, paid_amount,
+  status (Paid, Denied, Pending), denial_reason
+  ({", ".join(sorted({c["denial_reason"] for c in CLAIMS if c["denial_reason"]}))}), days_to_payment.
+- Three sample patients from the course (Robert Miller, Maria Gonzalez, Linda Chen) and what the
+  agent pipeline produced for them, through get_patient_case.
+- The insurers' rules used in the course:
+{PAYER_RULES}
+
+How to answer:
+- For ANY number about the claims, call query_claims or list_claims first. Never estimate or
+  invent numbers.
+- When a chart makes the answer clearer (trends, comparisons, shares), call make_chart with the
+  numbers you got, and put [[chart N]] on its own line where it belongs in your answer.
+  At most 2 charts per answer. Not every answer needs a chart.
+- Write for a busy manager: lead with the answer in one or two sentences, then a few bullet
+  points or a small table. Suggest a practical next step when it helps. Use Markdown.
+- If a question is outside RCM, answer it briefly and helpfully anyway.
+"""
+
+
+def _run_assistant_tool(name, args, charts):
+    try:
+        if name == "query_claims":
+            return _query_claims(args.get("measure"), args.get("group_by"), args.get("filters"), args.get("sort", "value_desc"))
+        if name == "list_claims":
+            return _list_claims(args.get("filters"), args.get("sort_by", "billed_amount"), args.get("limit", 10))
+        if name == "get_patient_case":
+            return _patient_case(args.get("patient", ""))
+        if name == "make_chart":
+            charts.append(args)
+            return {"chart_number": len(charts), "write_this_in_your_answer": f"[[chart {len(charts)}]]"}
+        return {"error": f"unknown tool {name}"}
+    except (ValueError, _FriendlyError) as err:
+        return {"error": str(err)}
+
+
+def _describe_step(name, args, result):
+    if name == "query_claims":
+        text = f"Looked up {args.get('measure', '?').replace('_', ' ')}"
+        if args.get("group_by"):
+            text += " by " + " and ".join(g.replace("_", " ") for g in args["group_by"])
+        if args.get("filters"):
+            text += " for " + ", ".join(f"{k} = {v}" for k, v in args["filters"].items())
+    elif name == "list_claims":
+        text = "Listed claims" + (" for " + ", ".join(f"{k} = {v}" for k, v in (args.get("filters") or {}).items()) if args.get("filters") else "")
+    elif name == "get_patient_case":
+        text = f"Read {args.get('patient', '?')}'s case file"
+    elif name == "make_chart":
+        text = f"Drew a chart: {args.get('title', '')}"
+    else:
+        text = name
+    if isinstance(result, dict) and result.get("error"):
+        text += f" (error: {result['error']})"
+    return text
+
+
+def _chat_reply(messages):
+    """Answer the latest message of a chat, letting the model call tools as often as it needs."""
+    convo = [
+        {"role": m["role"], "content": str(m.get("content", ""))[:8000]}
+        for m in messages[-16:]
+        if m.get("role") in ("user", "assistant") and str(m.get("content", "")).strip()
+    ]
+    if not convo or convo[-1]["role"] != "user":
+        raise _FriendlyError("Type a question first.")
+    charts, steps, total = [], [], 0.0
+    body = {"model": MODEL, "instructions": _ASSISTANT_PROMPT, "input": convo,
+            "tools": _ASSISTANT_TOOLS, "reasoning": {"effort": REASONING_EFFORT}}
+    for round_number in range(8):
+        data, cost = _post_responses(body)
+        total += cost
+        calls = [item for item in data.get("output", []) if item.get("type") == "function_call"]
+        if not calls:
+            break
+        outputs = []
+        for call in calls:
+            try:
+                args = json.loads(call.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            result = _run_assistant_tool(call.get("name"), args, charts)
+            steps.append({"text": _describe_step(call.get("name"), args, result),
+                          "tool": call.get("name"), "args": args})
+            outputs.append({"type": "function_call_output", "call_id": call["call_id"],
+                            "output": json.dumps(result, default=str)})
+        body = {"model": MODEL, "instructions": _ASSISTANT_PROMPT, "previous_response_id": data["id"],
+                "input": outputs, "tools": _ASSISTANT_TOOLS, "reasoning": {"effort": REASONING_EFFORT}}
+        if round_number >= 6:
+            body["tool_choice"] = "none"  # stop looking things up and answer
+    answer = _output_text(data).strip() or "Sorry, I could not finish that answer. Please ask again."
+    return {"answer": answer, "charts": charts, "steps": steps, "cost": total}
+
+
+class _ChatRequestHandler(_Handler):
+    def _send(self, status, content_type, payload):
+        data = payload.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            self._send(200, "text/html; charset=utf-8", _CHAT_PAGE)
+        else:
+            self._send(404, "text/plain", "not found")
+
+    def do_POST(self):
+        if not self.path.split("?")[0].endswith("/api/chat"):
+            self._send(404, "text/plain", "not found")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            request = json.loads(self.rfile.read(length) or b"{}")
+            result = _chat_reply(request.get("messages") or [])
+        except _FriendlyError as err:
+            result = {"error": str(err)}
+        except Exception as err:  # keep the page alive, show the reason
+            result = {"error": f"Something went wrong: {type(err).__name__}: {err}"}
+        self._send(200, "application/json", json.dumps(result, default=str))
+
+    def log_message(self, *args):  # keep the notebook output clean
+        pass
+
+
+_chat_server = {}
+
+
+def _in_colab():
+    try:
+        import google.colab  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+@_friendly
+def open_rcm_chat_assistant():
+    """Start the RCM chat assistant and show a link that opens it in a new browser tab."""
+    if not os.environ.get(KEY_NAME, "").strip():
+        raise _FriendlyError("There is no API key yet. Run setup_api_key() first.")
+    colab = _in_colab()
+    if "port" not in _chat_server:
+        with _socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        server = _Server(("0.0.0.0" if colab else "127.0.0.1", port), _ChatRequestHandler)
+        _threading.Thread(target=server.serve_forever, daemon=True).start()
+        _chat_server.update(port=port, server=server)
+    port = _chat_server["port"]
+    if colab:
+        from google.colab.output import eval_js
+
+        url = eval_js(f"google.colab.kernel.proxyPort({port}, {{'cache': false}})")
+        where = "It works while this notebook is open, and only for you (it is not a public link)."
+    else:
+        url = f"http://localhost:{port}/"
+        where = "It works while this notebook is running, on this computer."
+    _show(
+        _card(
+            "💬 Your RCM assistant is ready",
+            f'<a href="{html.escape(url)}" target="_blank" rel="noopener" style="display:inline-block;'
+            'background:#1f2328;color:#ffffff;text-decoration:none;border-radius:20px;padding:8px 18px;'
+            'font-weight:600">Open the RCM assistant in a new tab ↗</a>'
+            f'<div style="color:#57606a;margin-top:8px">{html.escape(where)} Ask it about the clinic\'s '
+            "claims (it can draw charts) or about the sample patients. Each question costs about a "
+            "tenth of a cent.</div>",
+            accent="#1f2328",
+        )
+    )
+
+
+_CHAT_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RCM Assistant</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+<style>
+  :root { --bg:#f7f7f5; --text:#1f1f1f; --muted:#6b6b6b; --line:#e3e2de; --card:#ffffff; --accent:#1f6feb; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+    font-family: ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  header { position:sticky; top:0; z-index:5; display:flex; align-items:center; justify-content:space-between;
+    padding:12px 20px; background:rgba(247,247,245,.92); backdrop-filter:blur(6px); border-bottom:1px solid var(--line); }
+  header .title { font-weight:650; font-size:15px; }
+  header .sub { color:var(--muted); font-size:12px; margin-left:8px; font-weight:400; }
+  header button { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:6px 12px;
+    font-size:13px; cursor:pointer; color:var(--text); }
+  header button:hover { background:#efefec; }
+  main { max-width:780px; margin:0 auto; padding:24px 20px 190px; }
+  .empty { text-align:center; margin-top:14vh; }
+  .empty h1 { font-weight:600; font-size:28px; margin:0 0 6px; }
+  .empty p { color:var(--muted); margin:0 0 26px; }
+  .chips { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:10px; text-align:left; }
+  .chip { border:1px solid var(--line); background:var(--card); border-radius:12px; padding:12px 14px;
+    font-size:14px; cursor:pointer; line-height:1.35; }
+  .chip:hover { border-color:#c9c8c3; background:#fcfcfb; }
+  .chip small { display:block; color:var(--muted); margin-top:3px; font-size:12px; }
+  .msg { margin:22px 0; line-height:1.6; font-size:15px; }
+  .user { display:flex; justify-content:flex-end; }
+  .user .bubble { background:#ebeae6; border-radius:18px; padding:10px 16px; max-width:80%; white-space:pre-wrap; }
+  .assistant .body > :first-child { margin-top:0; }
+  .assistant .body table { border-collapse:collapse; margin:10px 0; font-size:14px; }
+  .assistant .body th, .assistant .body td { border:1px solid var(--line); padding:5px 10px; text-align:left; }
+  .assistant .body th { background:#efeeea; }
+  .assistant .body code { background:#efeeea; padding:1px 5px; border-radius:4px; font-size:13px; }
+  .chart { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px 10px; margin:14px 0; }
+  .chart .ctitle { font-weight:600; font-size:14px; margin-bottom:8px; display:flex; justify-content:space-between; }
+  .chart .ctitle button { border:none; background:none; color:var(--muted); cursor:pointer; font-size:12px; }
+  .chart .canvas-box { position:relative; height:300px; }
+  details.steps { margin-top:10px; color:var(--muted); font-size:13px; }
+  details.steps summary { cursor:pointer; }
+  details.steps ol { margin:6px 0 0 0; padding-left:20px; }
+  .meta { color:var(--muted); font-size:12px; margin-top:6px; }
+  .error { background:#fdecea; color:#8a1c12; border:1px solid #f5c2bc; border-radius:10px; padding:10px 14px; }
+  .thinking { color:var(--muted); font-size:14px; display:flex; align-items:center; gap:8px; }
+  .dots span { display:inline-block; width:6px; height:6px; border-radius:50%; background:#9a9a96; margin-right:3px;
+    animation:blink 1.2s infinite both; }
+  .dots span:nth-child(2) { animation-delay:.2s; } .dots span:nth-child(3) { animation-delay:.4s; }
+  @keyframes blink { 0%,80%,100% { opacity:.25 } 40% { opacity:1 } }
+  .composer-wrap { position:fixed; left:0; right:0; bottom:0; padding:0 20px 14px;
+    background:linear-gradient(to bottom, rgba(247,247,245,0), var(--bg) 30%); }
+  .composer { max-width:780px; margin:0 auto; background:var(--card); border:1px solid #d6d5d0; border-radius:20px;
+    box-shadow:0 2px 12px rgba(0,0,0,.06); padding:10px 10px 10px 16px; display:flex; align-items:flex-end; gap:8px; }
+  .composer textarea { flex:1; border:none; outline:none; resize:none; font:inherit; font-size:15px; line-height:1.5;
+    max-height:200px; min-height:26px; padding:4px 0; background:transparent; color:var(--text); }
+  .composer button { width:36px; height:36px; border-radius:50%; border:none; background:var(--text); color:#fff;
+    font-size:17px; cursor:pointer; flex:none; }
+  .composer button:disabled { background:#c9c8c3; cursor:default; }
+  .note { max-width:780px; margin:6px auto 0; text-align:center; color:var(--muted); font-size:11.5px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title">RCM Assistant <span class="sub">gpt-6-luna · fictional clinic data</span></div>
+  <button id="new">New chat</button>
+</header>
+<main id="chat"></main>
+<div class="composer-wrap">
+  <div class="composer">
+    <textarea id="box" rows="1" placeholder="Ask about claims, denials, payers or a patient…"></textarea>
+    <button id="send" title="Send">↑</button>
+  </div>
+  <div class="note">The assistant can make mistakes. All patients, claims and insurers here are made up for teaching.</div>
+</div>
+<script>
+const SUGGESTIONS = [
+  ["Which payer denies the most claims?", "Compare denial rates in a chart",
+   "Which payer has the highest denial rate? Compare the denial rates of all payers in a chart."],
+  ["How did our denial rate change month by month?", "A trend line for 2026",
+   "How did our denial rate change month by month in 2026? Show it as a line chart."],
+  ["What are the top denial reasons, and how do we fix them?", "Where the lost money is",
+   "What are our top denial reasons by dollars lost, and how do we fix each one? Include a chart."],
+  ["Why was Maria Gonzalez's claim denied?", "Uses the agent pipeline's work",
+   "Why was Maria Gonzalez's claim denied, and what should the front desk do next time?"],
+];
+const chat = document.getElementById("chat"), box = document.getElementById("box"), sendBtn = document.getElementById("send");
+let history = [], busy = false, chartCount = 0;
+
+function esc(t) { return String(t).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function md(text) {
+  if (window.marked && window.DOMPurify) return DOMPurify.sanitize(marked.parse(text));
+  return "<p>" + esc(text).replace(/\n/g, "<br>") + "</p>";
+}
+function scrollDown() { window.scrollTo({top: document.body.scrollHeight, behavior: "smooth"}); }
+
+function showEmpty() {
+  chat.innerHTML = '<div class="empty"><h1>How can I help with your revenue cycle?</h1>' +
+    '<p>Ask a question in plain English. Ask for a chart and one appears here.</p><div class="chips">' +
+    SUGGESTIONS.map(s => '<div class="chip" data-q="' + esc(s[2]) + '">' + esc(s[0]) + '<small>' + esc(s[1]) + '</small></div>').join("") +
+    '</div></div>';
+  chat.querySelectorAll(".chip").forEach(c => c.onclick = () => send(c.dataset.q));
+}
+
+function addUser(text) {
+  const d = document.createElement("div");
+  d.className = "msg user"; d.innerHTML = '<div class="bubble">' + esc(text) + '</div>';
+  chat.appendChild(d);
+}
+
+const PALETTE = ["#2f6fdf", "#e0782b", "#2a9d6f", "#c43d5e", "#7b5cd6", "#b8941f", "#3a9fbf", "#8a8a85"];
+function fmt(v, kind) {
+  if (v === null || v === undefined) return "";
+  if (kind === "dollars") return "$" + Number(v).toLocaleString(undefined, {maximumFractionDigits: 0});
+  if (kind === "percent") return Number(v).toLocaleString(undefined, {maximumFractionDigits: 1}) + "%";
+  return Number(v).toLocaleString();
+}
+function drawChart(slot, spec) {
+  const id = "c" + (++chartCount), kind = spec.value_format || "number";
+  slot.className = "chart";
+  slot.innerHTML = '<div class="ctitle"><span>' + esc(spec.title || "Chart") + '</span><button>Download PNG</button></div>' +
+    '<div class="canvas-box"><canvas id="' + id + '"></canvas></div>';
+  if (!window.Chart) { slot.querySelector(".canvas-box").innerHTML = '<div class="meta">Charts could not load (no internet access to the chart library).</div>'; return; }
+  const t = spec.chart_type || "bar", round = t === "pie" || t === "doughnut";
+  const series = (spec.series || []).slice(0, round ? 1 : 8);
+  const datasets = series.map((s, i) => ({
+    label: s.name, data: s.values,
+    backgroundColor: round ? spec.labels.map((_, j) => PALETTE[j % PALETTE.length]) : PALETTE[i % PALETTE.length] + (t === "line" ? "" : "dd"),
+    borderColor: round ? "#ffffff" : PALETTE[i % PALETTE.length], borderWidth: t === "line" ? 2.5 : 1,
+    tension: 0, pointRadius: 3, borderRadius: round ? 0 : 4,
+  }));
+  const axis = (label, isValue) => ({ title: {display: !!label, text: label || ""}, grid: {color: "#ecebe7"},
+    ticks: isValue ? {callback: v => fmt(v, kind)} : {}, stacked: t === "stacked_bar", beginAtZero: true });
+  const horizontal = t === "horizontal_bar";
+  const chart = new Chart(document.getElementById(id), {
+    type: round ? t : (t === "line" ? "line" : "bar"),
+    data: { labels: spec.labels, datasets },
+    options: { responsive: true, maintainAspectRatio: false, indexAxis: horizontal ? "y" : "x",
+      plugins: { legend: { display: round || datasets.length > 1, position: "bottom" },
+        tooltip: { callbacks: { label: c => (c.dataset.label ? c.dataset.label + ": " : "") + fmt(c.raw, kind) } } },
+      scales: round ? {} : (horizontal ? { x: axis(spec.y_label, true), y: axis(spec.x_label, false) }
+                                       : { x: axis(spec.x_label, false), y: axis(spec.y_label, true) }) },
+  });
+  slot.querySelector("button").onclick = () => {
+    const a = document.createElement("a"); a.href = chart.toBase64Image("image/png", 1);
+    a.download = (spec.title || "chart").replace(/[^a-z0-9]+/gi, "_") + ".png"; a.click();
+  };
+}
+
+function addAssistant(data) {
+  const d = document.createElement("div");
+  d.className = "msg assistant";
+  const text = (data.answer || "").replace(/\[\[\s*chart\s*(\d+)\s*\]\]/gi, (_, n) => '<div class="chart-slot" data-n="' + n + '"></div>');
+  d.innerHTML = '<div class="body">' + md(text) + '</div>';
+  chat.appendChild(d);
+  const placed = new Set();
+  d.querySelectorAll(".chart-slot").forEach(slot => {
+    const n = Number(slot.dataset.n), spec = (data.charts || [])[n - 1];
+    if (spec && !placed.has(n)) { placed.add(n); drawChart(slot, spec); } else slot.remove();
+  });
+  (data.charts || []).forEach((spec, i) => {   // charts the answer forgot to place go at the end
+    if (!placed.has(i + 1)) { const slot = document.createElement("div"); d.querySelector(".body").appendChild(slot); drawChart(slot, spec); }
+  });
+  if (data.steps && data.steps.length) {
+    d.insertAdjacentHTML("beforeend", '<details class="steps"><summary>🔎 How I got this (' + data.steps.length +
+      ' step' + (data.steps.length > 1 ? "s" : "") + ')</summary><ol>' + data.steps.map(s => '<li>' + esc(s.text) + '</li>').join("") + '</ol></details>');
+  }
+  d.insertAdjacentHTML("beforeend", '<div class="meta">cost $' + Number(data.cost || 0).toFixed(4) + '</div>');
+  const titles = (data.charts || []).map((c, i) => "[chart " + (i + 1) + ": " + (c.title || "") + "]");
+  history.push({role: "assistant", content: (data.answer || "").replace(/\[\[\s*chart\s*(\d+)\s*\]\]/gi, (_, n) => titles[n - 1] || "")});
+}
+
+async function send(text) {
+  text = (text || "").trim();
+  if (!text || busy) return;
+  if (!history.length) chat.innerHTML = "";
+  busy = true; sendBtn.disabled = true; box.value = ""; grow();
+  addUser(text); history.push({role: "user", content: text});
+  const wait = document.createElement("div");
+  wait.className = "msg thinking"; wait.innerHTML = '<span class="dots"><span></span><span></span><span></span></span> Thinking and looking things up…';
+  chat.appendChild(wait); scrollDown();
+  try {
+    const r = await fetch("api/chat", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({messages: history})});
+    const data = await r.json();
+    wait.remove();
+    if (data.error) {
+      history.pop();
+      chat.insertAdjacentHTML("beforeend", '<div class="msg"><div class="error">' + esc(data.error) + '</div></div>');
+    } else addAssistant(data);
+  } catch (e) {
+    wait.remove(); history.pop();
+    chat.insertAdjacentHTML("beforeend", '<div class="msg"><div class="error">Lost the connection to the notebook. Is it still running? (' + esc(e.message) + ')</div></div>');
+  }
+  busy = false; sendBtn.disabled = false; box.focus(); scrollDown();
+}
+
+function grow() { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight, 200) + "px"; }
+box.addEventListener("input", grow);
+box.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(box.value); } });
+sendBtn.onclick = () => send(box.value);
+document.getElementById("new").onclick = () => { if (!busy) { history = []; showEmpty(); box.focus(); } };
+showEmpty(); box.focus();
+</script>
+</body>
+</html>
+"""
